@@ -242,3 +242,6 @@ label { font-weight: 700; }
   .topbar .lbl { display: none; }
   .called-sq { font-size: 2.2rem; }
 }
+
+.secret { color: var(--ink-soft); letter-spacing: 1px; }
+.log .private { background: rgba(42, 111, 151, .08); }

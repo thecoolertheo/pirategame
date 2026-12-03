@@ -98,8 +98,9 @@
 
   const getPlayer = (s, id) => s.players.find((p) => p.id === id);
   const score = (p) => p.cash + p.bank;
-  function addLog(s, text, kind) {
-    s.log.push({ round: s.round, text, kind: kind || 'info' });
+  /** `to` = ids of the only players who may see this line (until the game ends). Omit for public. */
+  function addLog(s, text, kind, to) {
+    s.log.push({ round: s.round, text, kind: kind || 'info', ...(to ? { to } : {}) });
     if (s.log.length > 300) s.log.shift();
   }
   const uncalled = (s) => {
@@ -127,34 +128,34 @@
       if (it.kind === 'money') {
         p.cash += it.value;
       } else if (id === 'DOUBLE') {
-        addLog(s, `${p.name} doubles their cash: ${fmt(p.cash)} → ${fmt(p.cash * 2)}.`, 'good');
+        addLog(s, `✨ ${p.name} doubles their cash: ${fmt(p.cash)} → ${fmt(p.cash * 2)}.`, 'good', [p.id]);
         p.cash *= 2;
       } else if (id === 'BANK') {
-        addLog(s, `${p.name} banks ${fmt(p.cash)} gold.`, 'good');
+        addLog(s, `🏦 ${p.name} banks ${fmt(p.cash)} gold.`, 'good', [p.id]);
         p.bank += p.cash;
         p.cash = 0;
       } else if (id === 'BOMB') {
-        addLog(s, p.cash ? `💣 ${p.name} hits a bomb and loses ${fmt(p.cash)} cash!` : `💣 ${p.name} hits a bomb, but has no cash to lose.`, 'bad');
+        addLog(s, p.cash ? `💣 ${p.name} hits a bomb and loses ${fmt(p.cash)} cash!` : `💣 ${p.name} hits a bomb, but has no cash to lose.`, 'bad', [p.id]);
         p.cash = 0;
       } else if (id === 'SKULL') {
         const loss = Math.ceil(p.cash / 2 / 100) * 100;
-        addLog(s, loss ? `💀 ${p.name} is cursed and loses ${fmt(loss)} gold.` : `💀 ${p.name} is cursed, but has no cash to lose.`, 'bad');
+        addLog(s, loss ? `💀 ${p.name} is cursed and loses ${fmt(loss)} gold.` : `💀 ${p.name} is cursed, but has no cash to lose.`, 'bad', [p.id]);
         p.cash -= loss;
       } else if (id === 'SHIELD') {
         p.shields++;
-        addLog(s, `${p.name} picks up a Shield 🛡️.`, 'good');
+        addLog(s, `🛡️ ${p.name} picks up a Shield.`, 'good', [p.id]);
       } else if (id === 'MIRROR') {
         p.mirrors++;
-        addLog(s, `${p.name} picks up a Mirror 🪞.`, 'good');
+        addLog(s, `🪞 ${p.name} picks up a Mirror.`, 'good', [p.id]);
       } else if (id === 'CHOOSE') {
         s.choosers.push(p.id);
       } else if (it.kind === 'target') {
         if (multi) s.pending[p.id] = { item: id, target: null };
-        else addLog(s, `${p.name} found ${it.name}, but there is nobody to use it on.`);
+        else addLog(s, `${p.name} found ${it.name}, but there is nobody to use it on.`, 'info', [p.id]);
       }
     }
     const money = s.players.filter((p) => ITEMS[p.lastItem].kind === 'money');
-    if (money.length) addLog(s, money.map((p) => `${p.name} +${fmt(ITEMS[p.lastItem].value)}`).join(', '), 'money');
+    for (const p of money) addLog(s, `${ITEMS[p.lastItem].icon} ${p.name} finds ${fmt(ITEMS[p.lastItem].value)} gold.`, 'money', [p.id]);
 
     if (Object.keys(s.pending).length) s.phase = 'deciding';
     else finishRound(s);
@@ -177,14 +178,17 @@
       return;
     }
     if (item === 'ROB') {
-      addLog(s, `🗡️ ${from.name} robs ${to.name} of ${fmt(to.cash)} gold!`, 'bad');
+      addLog(s, `🗡️ ${from.name} robs ${to.name}!`, 'bad');
+      addLog(s, `${from.name} took ${fmt(to.cash)} gold from ${to.name}.`, 'quiet', [from.id, to.id]);
       from.cash += to.cash;
       to.cash = 0;
     } else if (item === 'KILL') {
-      addLog(s, `⚔️ ${from.name} kills ${to.name}, wiping out ${fmt(to.cash)} cash!`, 'bad');
+      addLog(s, `⚔️ ${from.name} kills ${to.name}!`, 'bad');
+      addLog(s, `${to.name} lost ${fmt(to.cash)} cash.`, 'quiet', [to.id]);
       to.cash = 0;
     } else if (item === 'SWAP') {
-      addLog(s, `🔄 ${from.name} (${fmt(from.cash)}) swaps cash with ${to.name} (${fmt(to.cash)}).`, 'info');
+      addLog(s, `🔄 ${from.name} swaps cash with ${to.name}!`, 'info');
+      addLog(s, `${from.name} had ${fmt(from.cash)}, ${to.name} had ${fmt(to.cash)}.`, 'quiet', [from.id, to.id]);
       [from.cash, to.cash] = [to.cash, from.cash];
     }
   }
@@ -231,21 +235,25 @@
     return null;
   }
 
-  /** Picks a sensible target for a bot (or a player who ran out of time). */
+  /**
+   * Picks a target for a bot (or a player who ran out of time).
+   * Cash and defences are secret, so bots only use what any player could know:
+   * they tend to go after pirates who have been robbing, killing or receiving presents.
+   */
   function autoTarget(s, playerId) {
     const d = s.pending[playerId];
-    const me = getPlayer(s, playerId);
     const others = s.players.filter((p) => p.id !== playerId);
     if (!d || !others.length) return null;
-    const byCash = others.slice().sort((a, b) => b.cash - a.cash);
-    if (d.item === 'GIFT') return others[Math.floor(Math.random() * others.length)].id;
-    if (d.item === 'SWAP') {
-      const best = byCash[0];
-      return best.cash > me.cash ? best.id : byCash[byCash.length - 1].id;
+    const pick = (list) => list[Math.floor(Math.random() * list.length)].id;
+    if (d.item === 'GIFT') return pick(others);
+    const suspects = new Set();
+    for (const l of s.log) {
+      if (l.to) continue;
+      for (const p of others) {
+        if (l.text.includes(`${p.name} robs`) || l.text.includes(`${p.name} kills`) || l.text.includes(`gives ${p.name} a present`)) suspects.add(p);
+      }
     }
-    // Rob / Kill: go for the richest, preferring someone without defences.
-    const open = byCash.filter((p) => !p.shields && !p.mirrors);
-    return (open[0] || byCash[0]).id;
+    return pick(suspects.size && Math.random() < 0.7 ? [...suspects] : others);
   }
 
   function autoDecide(s, playerId) {
@@ -273,10 +281,15 @@
       .map((p) => ({ id: p.id, name: p.name, cash: p.cash, bank: p.bank, total: score(p), bot: p.bot }));
   }
 
-  /** What a given player is allowed to see. Other players' grids stay secret until the end. */
+  /**
+   * What a given player is allowed to see. Other players' maps, cash, bank,
+   * shields, mirrors and items stay secret until the game ends. Only attacks
+   * (Rob, Kill, Swap, Present) and whether a defence stopped them are announced.
+   */
   function publicView(s, viewerId) {
     const over = s.phase === 'over';
     const me = getPlayer(s, viewerId);
+    const sees = (p) => over || p.id === viewerId;
     return {
       called: s.called.slice(),
       current: s.current,
@@ -286,11 +299,18 @@
       myPending: s.pending[viewerId] ? { item: s.pending[viewerId].item, chosen: !!s.pending[viewerId].target } : null,
       myGrid: me ? me.grid.slice() : null,
       players: s.players.map((p) => ({
-        id: p.id, name: p.name, bot: p.bot, cash: p.cash, bank: p.bank, total: score(p),
-        shields: p.shields, mirrors: p.mirrors, lastItem: p.lastItem,
+        id: p.id, name: p.name, bot: p.bot,
+        secret: !sees(p),
+        cash: sees(p) ? p.cash : null,
+        bank: sees(p) ? p.bank : null,
+        total: sees(p) ? score(p) : null,
+        shields: sees(p) ? p.shields : null,
+        mirrors: sees(p) ? p.mirrors : null,
+        lastItem: sees(p) ? p.lastItem : null,
         waiting: !!(s.pending[p.id] && !s.pending[p.id].target),
       })),
-      log: s.log.slice(-80),
+      log: s.log.filter((l) => over || !l.to || l.to.includes(viewerId)).slice(-100)
+        .map((l) => ({ round: l.round, text: l.text, kind: l.kind, private: !!l.to })),
       results: over ? rankings(s) : null,
       grids: over ? Object.fromEntries(s.players.map((p) => [p.id, p.grid.slice()])) : null,
     };

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const G = require('../shared/game');
+const G = require('../public/game');
 
 test('the item bag has exactly 49 items', () => {
   assert.strictEqual(G.bag().length, 49);
@@ -92,4 +92,27 @@ test('other players grids are hidden until the end', () => {
   const v = G.publicView(s, 'a');
   assert.strictEqual(v.grids, null);
   assert.ok(!JSON.stringify(v.players).includes('grid'));
+});
+
+test('cash, bank, defences and private events are secret until the end', () => {
+  const s = G.createGame([
+    { id: 'a', name: 'A', grid: gridWith({ 0: 'M5000', 1: 'BANK', 2: 'SHIELD', 3: 'ROB' }) },
+    { id: 'b', name: 'B', grid: gridWith({ 0: 'M3000', 1: 'M1000', 2: 'M200', 3: 'M200' }) },
+  ]);
+  for (let i = 0; i < 4; i++) G.callSquare(s, i);
+  G.decide(s, 'a', 'b');
+  const vb = G.publicView(s, 'b');
+  const a = vb.players.find((p) => p.id === 'a');
+  assert.strictEqual(a.cash, null);
+  assert.strictEqual(a.bank, null);
+  assert.strictEqual(a.shields, null);
+  assert.strictEqual(a.lastItem, null);
+  assert.ok(a.secret);
+  const text = vb.log.map((l) => l.text).join('\n');
+  assert.ok(!/banks|Shield|5,000|finds 5,000/.test(text), text);
+  assert.ok(text.includes('A robs B!'), 'robs are public');
+  assert.ok(text.includes('took 4,400 gold'), 'the victim learns how much was taken');
+  // A third party would not see the amount.
+  const own = vb.players.find((p) => p.id === 'b');
+  assert.strictEqual(own.cash, 0);
 });

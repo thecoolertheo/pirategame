@@ -61,6 +61,7 @@
         h('span', null, h('b', null, `${ITEMS[id].name} ×${ITEMS[id].count}`), h('br'), ITEMS[id].desc)))),
       h('h3', null, 'Good to know'),
       h('ul', null,
+        h('li', null, '🔒 Secret chests: nobody can see anyone else\'s cash, bank, Shields or Mirrors, or what they found, until the game ends. Only Robs, Kills, Swaps and Presents (and any Shield or Mirror that stops them) are announced.'),
         h('li', null, 'Shields and Mirrors are kept until someone attacks you, then used automatically (Mirror first).'),
         h('li', null, 'Attacks happen in this order each round: Presents, Swaps, Robs, then Kills.'),
         h('li', null, 'Only cash can be stolen, swapped or lost. Banked gold is safe forever.'),
@@ -120,37 +121,52 @@
   });
 
   // ------------------------------------------------------------------ online controller
+  // Talks to POST /api. Actions are sent straight away; in between, the
+  // browser checks in about once a second to pick up what others did.
+  const POLL_MS = 1000;
   class OnlineCtrl {
     constructor() {
       this.mode = 'online';
-      this.ws = null;
-      this.closed = false;
-      this.queue = [];
       this.session = null;
-      this.retries = 0;
-      this.connect();
+      this.closed = false;
+      this.chatSince = null;
+      this.seq = 0;
+      this.applied = 0;
+      this.fails = 0;
+      this.polling = false;
+      this.timer = setInterval(() => this.poll(), POLL_MS);
     }
-    connect() {
-      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-      this.ws = ws;
-      ws.onopen = () => {
-        this.retries = 0;
-        setConn(null);
-        if (this.session) ws.send(JSON.stringify({ type: 'resume', ...this.session }));
-        for (const m of this.queue.splice(0)) ws.send(JSON.stringify(m));
-      };
-      ws.onmessage = (e) => this.onMessage(JSON.parse(e.data));
-      ws.onclose = () => {
-        if (this.closed || ctrl !== this) return;
-        setConn('Reconnecting…');
-        const delay = Math.min(8000, 800 * 2 ** this.retries++);
-        setTimeout(() => { if (!this.closed && ctrl === this) this.connect(); }, delay);
-      };
+    async request(obj) {
+      const body = { ...obj };
+      if (this.session) {
+        if (!body.code) body.code = this.session.code;
+        body.token = this.session.token;
+      }
+      if (this.chatSince != null) body.chatSince = this.chatSince;
+      const seq = ++this.seq;
+      let msgs;
+      try {
+        const r = await fetch('/api', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        msgs = await r.json();
+      } catch {
+        if (++this.fails >= 3) setConn('Reconnecting…');
+        if (obj.type !== 'poll') toast('Could not reach the ship. Check your connection.');
+        return;
+      }
+      this.fails = 0;
+      setConn(null);
+      if (ctrl !== this || this.closed) return;
+      for (const m of msgs) {
+        if (m.type === 'state' && seq < this.applied) continue; // an older reply arrived late
+        if (m.type === 'state') this.applied = seq;
+        this.onMessage(m);
+      }
     }
-    send(obj) {
-      if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj));
-      else if (obj.type !== 'chat') this.queue.push(obj);
-      else toast('Not connected right now.');
+    send(obj) { return this.request(obj); }
+    poll() {
+      if (!this.session || this.closed || this.polling) return;
+      this.polling = true;
+      this.request({ type: 'poll' }).finally(() => { this.polling = false; });
     }
     onMessage(msg) {
       switch (msg.type) {
@@ -160,8 +176,15 @@
           history.replaceState(null, '', `/?code=${msg.code}`);
           break;
         case 'state': onView(msg); break;
-        case 'chat': addChat(msg.msg); break;
-        case 'chatHistory': setChatHistory(msg.messages); break;
+        case 'chat':
+          if (this.chatSince != null && msg.msg.id <= this.chatSince) break;
+          this.chatSince = msg.msg.id;
+          addChat(msg.msg);
+          break;
+        case 'chatHistory':
+          setChatHistory(msg.messages);
+          this.chatSince = msg.messages.length ? msg.messages[msg.messages.length - 1].id : 0;
+          break;
         case 'error': toast(msg.message); if (!this.session) goHome(); break;
         case 'resumeFailed':
           toast('That game is no longer available.');
@@ -169,22 +192,21 @@
           break;
         case 'left':
           if (msg.reason === 'kicked') toast('The host removed you from the lobby.');
-          if (msg.reason === 'replaced') toast('You opened this game in another tab.');
           goHome();
           break;
         default:
       }
     }
-    leave() { this.send({ type: 'leave' }); this.close(); }
+    leave() { if (this.session) this.request({ type: 'leave' }); this.close(); }
     close() {
       this.closed = true;
+      clearInterval(this.timer);
       sessionStorage.removeItem(SESSION_KEY);
-      try { this.ws.close(); } catch { /* ignore */ }
     }
     decide(target) { this.send({ type: 'decide', target }); }
     choose(idx) { this.send({ type: 'choose', idx }); }
     call() { this.send({ type: 'call' }); }
-    setSettings(s) { this.send({ type: 'settings', ...s }); }
+    setSettings(st) { this.send({ type: 'settings', ...st }); }
     submitGrid(grid, ready) { this.send({ type: 'grid', grid, ready }); }
     playAgain() { this.send({ type: 'playAgain' }); }
   }
@@ -630,8 +652,8 @@
         h('div', { class: 'row' }, h('h3', null, `${ITEMS[item].icon} Choose who to ${G.VERB[item]}`), h('span', { class: 'spacer' }), timerEl()),
         h('div', { class: 'targets' }, gv.players.filter((p) => p.id !== view.youId).map((p) => h('button', {
           class: 'btn secondary target', type: 'button', onclick: () => ctrl.decide(p.id),
-        }, h('span', null, `${p.bot ? '🤖 ' : ''}${p.name}`), h('small', null, `💰 ${fmt(p.cash)} cash · 🏦 ${fmt(p.bank)}`),
-        (p.shields || p.mirrors) ? h('small', null, `${'🛡️'.repeat(p.shields)}${'🪞'.repeat(p.mirrors)} protected`) : null))));
+        }, h('span', null, `${p.bot ? '🤖 ' : ''}${p.name}`), h('small', null, '💰 ??? · 🛡️ ?'))),
+        h('p', { class: 'muted', style: 'margin:.6rem 0 0' }, 'Nobody knows how much gold the others have, or who is hiding a Shield or Mirror. Choose wisely!')));
     } else if (choosing) {
       action = h('div', { class: 'card action' },
         h('div', { class: 'row' }, h('h3', null, '🧭 Pick the next square!'), h('span', { class: 'spacer' }), timerEl()),
@@ -669,18 +691,21 @@
   }
 
   function scoreboard(gv, final) {
-    const rows = gv.players.slice().sort((a, b) => b.total - a.total);
+    const rows = gv.players.slice().sort((a, b) => (b.total ?? -1) - (a.total ?? -1));
+    const secret = h('span', { class: 'secret', title: 'Secret until the end of the game' }, '???');
+    const num = (p, v) => (p.secret ? secret.cloneNode(true) : fmt(v));
     return h('div', { class: 'card' },
       h('h3', null, final ? '🏆 Final scores' : '💰 Treasure chests'),
       h('table', { class: 'scores' },
-        h('thead', null, h('tr', null, h('th', null, '#'), h('th', null, 'Pirate'), !final && h('th', { title: 'Last item' }, 'Last'), h('th', { class: 'num' }, 'Cash'), h('th', { class: 'num' }, 'Bank'), h('th', { class: 'num' }, 'Total'))),
+        h('thead', null, h('tr', null, final && h('th', null, '#'), h('th', null, 'Pirate'), !final && h('th', { title: 'Last item' }, 'Last'), h('th', { class: 'num' }, 'Cash'), h('th', { class: 'num' }, 'Bank'), h('th', { class: 'num' }, 'Total'))),
         h('tbody', null, rows.map((p, i) => h('tr', { class: p.id === view.youId ? 'me' : null },
-          h('td', null, i + 1),
-          h('td', null, `${p.bot ? '🤖 ' : ''}${p.name}`, ' ', '🛡️'.repeat(p.shields), '🪞'.repeat(p.mirrors), p.waiting ? ' ⏳' : ''),
-          !final && h('td', { class: 'last', title: p.lastItem ? ITEMS[p.lastItem].name : '' }, p.lastItem ? ITEMS[p.lastItem].icon : ''),
-          h('td', { class: 'num' }, fmt(p.cash)),
-          h('td', { class: 'num' }, fmt(p.bank)),
-          h('td', { class: 'num' }, h('b', null, fmt(p.total))))))));
+          final && h('td', null, i + 1),
+          h('td', null, `${p.bot ? '🤖 ' : ''}${p.name}`, ' ', p.secret ? '' : '🛡️'.repeat(p.shields) + '🪞'.repeat(p.mirrors), p.waiting ? ' ⏳' : ''),
+          !final && h('td', { class: 'last', title: p.lastItem ? ITEMS[p.lastItem].name : 'Secret' }, p.lastItem ? ITEMS[p.lastItem].icon : (p.secret ? '❔' : '')),
+          h('td', { class: 'num' }, num(p, p.cash)),
+          h('td', { class: 'num' }, num(p, p.bank)),
+          h('td', { class: 'num' }, p.secret ? secret.cloneNode(true) : h('b', null, fmt(p.total))))))),
+      !final && h('p', { class: 'muted', style: 'margin:.6rem 0 0; font-size:.85rem' }, '🔒 Everyone\'s gold, bank, Shields and Mirrors are secret until the game ends. Only Robs, Kills, Swaps and Presents are announced.'));
   }
 
   function hostBox() {
@@ -691,7 +716,7 @@
   function logBox(gv) {
     return h('div', { class: 'card' },
       h('h3', null, '📖 Captain\'s log'),
-      h('div', { class: 'log' }, groupLog(gv.log).map((l) => h('div', { class: l.kind }, l.text))));
+      h('div', { class: 'log' }, groupLog(gv.log).map((l) => h('div', { class: l.kind + (l.private ? ' private' : ''), title: l.private ? (gv.phase === 'over' ? 'Was secret during the game' : 'Only you can see this') : null }, l.private ? '🔒 ' : '', l.text))));
   }
 
   // Newest round first, but each round's lines in the order they happened.
@@ -739,6 +764,7 @@
     if (sess && sess.code && sess.token) {
       ctrl = new OnlineCtrl();
       ctrl.session = sess;
+      ctrl.poll();
     }
   } catch { /* ignore */ }
   render();
