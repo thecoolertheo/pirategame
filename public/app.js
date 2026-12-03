@@ -340,6 +340,13 @@
     }
     if (v.phase !== 'game') ui.resultsTab = null;
     ui.deadlineAt = v.deadlineIn != null ? Date.now() + v.deadlineIn : null;
+    // The browser checks in every second. Only rebuild the screen when something
+    // actually changed, so buttons, focus, scrolling and open menus aren't reset.
+    // (The countdown text is updated separately by the timer below.)
+    const { deadlineIn, ...rest } = v;
+    const sig = JSON.stringify(rest) + (deadlineIn != null ? '|timer' : '');
+    if (sig === ui.viewSig) return;
+    ui.viewSig = sig;
     render();
   }
 
@@ -348,6 +355,7 @@
     ctrl = null;
     view = null;
     ui.lastPhase = null;
+    ui.viewSig = null;
     ui.setupKey = null;
     chatLog.replaceChildren();
     setConn(null);
