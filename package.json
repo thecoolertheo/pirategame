@@ -1,0 +1,17 @@
+{
+  "name": "pirategame",
+  "version": "1.0.0",
+  "description": "The classroom 7x7 Pirate Game, playable online with 6-letter lobby codes or locally on one device.",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
+}
